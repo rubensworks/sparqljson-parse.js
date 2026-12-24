@@ -1,4 +1,4 @@
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { arrayifyStream } from 'arrayify-stream';
 import 'jest-rdf';
 import { DataFactory } from 'rdf-data-factory';
@@ -325,6 +325,174 @@ describe('SparqlJsonParser', () => {
         stream.on('metadata', resolve);
         stream.on('end', reject);
       })).resolves.toEqual({ httpRequests: 0 });
+    });
+
+    describe('for responses in chunks', () => {
+      const document = `{
+  "head": { "vars": [ "a", "b" ], "link": [ "\\"bindings\\": [" ], "bindings": [ {} ] },
+  "results": {
+    "distinct": false,
+    "bindings": [
+      { "a": { "type": "literal", "value": "}} ]}} \\" \\\\\\" \\\\ { [ é 😀 \\uFEFF\uFEFF 漢" } },
+      {},
+      {
+        "a": { "type": "uri", "value": "http://example.org/a" },
+        "b": { "type": "literal", "value": "b", "xml:lang": "en" }
+      },
+      { "a": { "type": "triple", "value": {
+        "subject": { "type": "uri", "value": "s" },
+        "predicate": { "type": "uri", "value": "p" },
+        "object": { "type": "literal", "value": "}}" }
+      } } }
+    ]
+  },
+  "metadata": { "results": { "bindings": [ { "a": {} } ] } }
+}
+`;
+      const bytes = Buffer.from(document);
+
+      function chunk(buffer: Buffer, size: number): Buffer[] {
+        const chunks: Buffer[] = [];
+        for (let start = 0; start < buffer.length; start += size) {
+          chunks.push(buffer.subarray(start, start + size));
+        }
+        return chunks;
+      }
+
+      function parseChunks(chunks: (Buffer | string)[], jsonParser = parser): Promise<any[]> {
+        return arrayifyStream(jsonParser.parseJsonResultsStream(Readable.from(chunks, { objectMode: true })));
+      }
+
+      it('should parse a response split at any position', async() => {
+        const expected = parser.parseJsonResults(JSON.parse(document));
+        expect(expected).toHaveLength(4);
+        for (let position = 0; position <= bytes.length; position++) {
+          await expect(parseChunks([ bytes.subarray(0, position), bytes.subarray(position) ])).resolves
+            .toEqual(expected);
+        }
+      });
+
+      it('should parse a response in chunks of one byte', async() => {
+        await expect(parseChunks(chunk(bytes, 1))).resolves
+          .toEqual(parser.parseJsonResults(JSON.parse(document)));
+      });
+
+      it('should parse a response in string chunks', async() => {
+        await expect(parseChunks([ ...document ])).resolves.toEqual(parser.parseJsonResults(JSON.parse(document)));
+      });
+
+      it('should emit the events of a response in chunks of one byte', async() => {
+        const stream = parser.parseJsonResultsStream(Readable.from(chunk(bytes, 1), { objectMode: true }));
+        const variables = new Promise(resolve => stream.on('variables', resolve));
+        const link = new Promise(resolve => stream.on('link', resolve));
+        const metadata = new Promise(resolve => stream.on('metadata', resolve));
+        await arrayifyStream(stream);
+        await expect(variables).resolves.toEqualRdfTermArray([ DF.variable('a'), DF.variable('b') ]);
+        await expect(link).resolves.toEqual([ '"bindings": [' ]);
+        await expect(metadata).resolves.toEqual({ results: { bindings: [{ a: {}}]}});
+      });
+
+      it('should parse a response with a surrogate pair in the head at the end of a chunk', async() => {
+        const link = `😀${'a'.repeat(63)}`;
+        const stream = parser.parseJsonResultsStream(Readable.from([
+          Buffer.from(`{"head":{"link":["${link}`),
+          Buffer.from('"]},"results":{"bindings":[]}}'),
+        ], { objectMode: true }));
+        const links = new Promise(resolve => stream.on('link', resolve));
+        await expect(arrayifyStream(stream)).resolves.toEqual([]);
+        await expect(links).resolves.toEqual([ link ]);
+      });
+
+      it('should parse a response with the head after the results', async() => {
+        const stream = parser.parseJsonResultsStream(streamifyString(
+          '{"results":{"bindings":[{"a":{"type":"uri","value":"a"}}]},"head":{"vars":["a"]}}',
+        ));
+        const variables = new Promise(resolve => stream.on('variables', resolve));
+        await expect(arrayifyStream(stream)).resolves.toEqual([{ '?a': DF.namedNode('a') }]);
+        await expect(variables).resolves.toEqualRdfTermArray([ DF.variable('a') ]);
+      });
+
+      it('should parse a response with an empty solution', async() => {
+        await expect(parseChunks([ '{"results":{"bindings":[ {} ', ', {} ]}}' ])).resolves.toEqual([{}, {}]);
+      });
+
+      it('should parse a response with a second bindings array', async() => {
+        await expect(parseChunks([
+          '{"results":{"bindings":[{"a":{"type":"uri","value":"a"}}],"bindings":[{"a":{"type":"uri","value":"b"}}]}}',
+        ])).resolves.toEqual([{ '?a': DF.namedNode('a') }, { '?a': DF.namedNode('b') }]);
+      });
+
+      it('should parse a response with whitespace in the bindings key that exceeds a chunk', async() => {
+        await expect(parseChunks([
+          `{"results":{"bindings"${' '.repeat(100)}`,
+          ':[{"a":{"type":"uri","value":"a"}}]}}',
+        ])).resolves.toEqual([{ '?a': DF.namedNode('a') }]);
+      });
+
+      it('should parse solutions with trailing commas, as before', async() => {
+        const expected = [{ '?a': DF.namedNode('a') }, { '?a': DF.namedNode('b') }];
+        const text = '{"results":{"bindings":[{"a":{"type":"uri","value":"a"}},{"a":{"type":"uri","value":"b"},},]}}';
+        const split = text.indexOf('},{') + 2;
+        await expect(parseChunks([ text ])).resolves.toEqual(expected);
+        await expect(parseChunks([ text.slice(0, split), text.slice(split) ])).resolves.toEqual(expected);
+      });
+
+      it('should emit an error on an invalid solution', async() => {
+        await expect(parseChunks([ '{"results":{"bindings":[{"a":{"type":"uri","value":"a"}},', '{"a":x}]}}' ])).rejects
+          .toThrow('Unexpected "x"');
+      });
+
+      it('should emit an error on an invalid solution end', async() => {
+        await expect(parseChunks([ '{"results":{"bindings":[{"a":{"type":"uri","value":"a"}}}]}}' ])).rejects
+          .toThrow('Unexpected RIGHT_BRACE');
+      });
+
+      it('should emit an error on a truncated response', async() => {
+        await expect(parseChunks([ bytes.subarray(0, 300) ])).rejects
+          .toThrow('No valid SPARQL query results were found.');
+      });
+
+      it('should emit the solutions in a truncated response if errors on missing results are suppressed', async() => {
+        const lenientParser = new SparqlJsonParser({ prefixVariableQuestionMark: true });
+        await expect(parseChunks([ bytes.subarray(0, 300) ], lenientParser)).resolves
+          .toEqual(parser.parseJsonResults(JSON.parse(document)).slice(0, 2));
+      });
+
+      it('should parse random responses in chunks, and their truncations', async() => {
+        let seed = 1;
+        const random = (n: number): number => {
+          seed = (seed * 1_103_515_245 + 12_345) & 0x7F_FF_FF_FF;
+          return (seed >> 8) % n;
+        };
+        const fragments = [ '}}', '}},', ']}}', '"', '\\', '{', '[', ']', '},{', 'é', '😀', '\uFEFF', ' ', '\n', 'a' ];
+        const value = (): string => Array.from({ length: random(8) }, () => fragments[random(fragments.length)])
+          .join('');
+        const term = (depth: number): any => random(6) === 0 && depth < 2 ?
+            {
+              type: 'triple',
+              value: { subject: term(depth + 1), predicate: term(depth + 1), object: term(depth + 1) },
+            } :
+            { type: 'literal', value: value() };
+        const solution = (): any => Object
+          .fromEntries(Array.from({ length: random(4) }, (_, i) => [ `v${i}`, term(0) ]));
+        const lenientParser = new SparqlJsonParser({ prefixVariableQuestionMark: true });
+
+        for (let i = 0; i < 300; i++) {
+          const text = JSON.stringify({
+            head: { vars: [ 'v0' ]},
+            results: { bindings: Array.from({ length: random(12) }, solution) },
+            ...random(4) === 0 ? { metadata: { bindings: [{ a: {}}]}} : {},
+          }, null, random(3));
+          const buffer = Buffer.from(text);
+          const size = random(4) === 0 ? 1 : 1 + random([ 20, 200, 100_000 ][random(3)]);
+          const expected = parser.parseJsonResults(JSON.parse(text));
+          await expect(parseChunks(chunk(buffer, size))).resolves.toEqual(expected);
+
+          const truncated = buffer.subarray(0, random(buffer.length));
+          const solutions = await parseChunks(chunk(truncated, size), lenientParser);
+          expect(solutions).toEqual(expected.slice(0, solutions.length));
+        }
+      });
     });
   });
 
