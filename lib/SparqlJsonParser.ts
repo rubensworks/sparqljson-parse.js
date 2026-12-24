@@ -1,6 +1,7 @@
 import type * as RDF from '@rdfjs/types';
 import { DataFactory } from 'rdf-data-factory';
 import { Transform } from 'readable-stream';
+import { SolutionsSplitter } from './SolutionsSplitter';
 
 const JsonParser = require('@bergos/jsonparse');
 
@@ -69,6 +70,14 @@ export class SparqlJsonParser {
     jsonParser.onError = errorListener;
     let variablesFound = false;
     let resultsFound = false;
+    let splitBindings: unknown[] | undefined;
+    const pushBindings = (rawBindings: any): void => {
+      try {
+        resultStream.push(this.parseJsonBindings(rawBindings));
+      } catch (error: unknown) {
+        resultStream.emit('error', error);
+      }
+    };
     jsonParser.onValue = (value: any) => {
       if (jsonParser.key === 'vars' && jsonParser.stack.length === 2 && jsonParser.stack[1].key === 'head') {
         resultStream.emit('variables', value.map((variable: string) => this.dataFactory.variable!(variable)));
@@ -86,28 +95,46 @@ export class SparqlJsonParser {
           jsonParser.stack.length === 3 &&
           jsonParser.stack[1].key === 'results' &&
           jsonParser.stack[2].key === 'bindings') {
-        try {
-          resultStream.push(this.parseJsonBindings(value));
-        } catch (error: unknown) {
-          resultStream.emit('error', error);
+        if (jsonParser.value !== splitBindings || jsonParser.key > 0 || !splitter.splitOffSolutions) {
+          pushBindings(value);
         }
       } else if (jsonParser.key === 'metadata' && jsonParser.stack.length === 1) {
         resultStream.emit('metadata', value);
       }
     };
 
-    const resultStream = sparqlResponseStream
-      .on('end', () => {
-        if (!resultsFound && !this.suppressMissingStreamResultsError) {
-          resultStream.emit('error', new Error('No valid SPARQL query results were found.'));
-        } else if (!variablesFound) {
-          resultStream.emit('variables', []);
+    // The bindings are split off and parsed natively, as this is much faster than with the parser above
+    const splitter = new SolutionsSplitter({
+      text: text => jsonParser.write(text),
+      solution: pushBindings,
+      isAtSolutionsStart() {
+        if (jsonParser.tState === JsonParser.C.START &&
+          jsonParser.state === JsonParser.C.VALUE &&
+          jsonParser.key === 0 &&
+          jsonParser.stack.length === 3 &&
+          jsonParser.stack[1].key === 'results' &&
+          jsonParser.stack[2].key === 'bindings') {
+          splitBindings = jsonParser.value;
+          return true;
         }
-      })
+        return false;
+      },
+    });
+    const suppressMissingStreamResultsError = this.suppressMissingStreamResultsError;
+    const resultStream = sparqlResponseStream
       .pipe(new Transform({
         objectMode: true,
         transform(chunk: any, encoding: string, callback: (error?: Error | null, data?: any) => void) {
-          jsonParser.write(chunk);
+          splitter.write(chunk);
+          callback();
+        },
+        flush(callback: (error?: Error | null, data?: any) => void) {
+          splitter.end();
+          if (!resultsFound && !suppressMissingStreamResultsError) {
+            resultStream.emit('error', new Error('No valid SPARQL query results were found.'));
+          } else if (!variablesFound) {
+            resultStream.emit('variables', []);
+          }
           callback();
         },
       }));
