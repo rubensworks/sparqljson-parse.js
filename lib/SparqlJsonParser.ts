@@ -70,7 +70,6 @@ export class SparqlJsonParser {
     jsonParser.onError = errorListener;
     let variablesFound = false;
     let resultsFound = false;
-    let splitBindings: unknown[] | undefined;
     const pushBindings = (rawBindings: any): void => {
       try {
         resultStream.push(this.parseJsonBindings(rawBindings));
@@ -95,9 +94,7 @@ export class SparqlJsonParser {
           jsonParser.stack.length === 3 &&
           jsonParser.stack[1].key === 'results' &&
           jsonParser.stack[2].key === 'bindings') {
-        if (jsonParser.value !== splitBindings || jsonParser.key > 0 || !splitter.splitOffSolutions) {
-          pushBindings(value);
-        }
+        pushBindings(value);
       } else if (jsonParser.key === 'metadata' && jsonParser.stack.length === 1) {
         resultStream.emit('metadata', value);
       }
@@ -108,16 +105,15 @@ export class SparqlJsonParser {
       text: text => jsonParser.write(text),
       solution: pushBindings,
       isAtSolutionsStart() {
-        if (jsonParser.tState === JsonParser.C.START &&
+        return jsonParser.tState === JsonParser.C.START &&
           jsonParser.state === JsonParser.C.VALUE &&
           jsonParser.key === 0 &&
           jsonParser.stack.length === 3 &&
           jsonParser.stack[1].key === 'results' &&
-          jsonParser.stack[2].key === 'bindings') {
-          splitBindings = jsonParser.value;
-          return true;
-        }
-        return false;
+          jsonParser.stack[2].key === 'bindings';
+      },
+      skipSolutions() {
+        jsonParser.state = JsonParser.C.COMMA;
       },
     });
     const suppressMissingStreamResultsError = this.suppressMissingStreamResultsError;

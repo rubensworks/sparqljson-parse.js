@@ -26,13 +26,6 @@ export class SolutionsSplitter {
     this.handlers = handlers;
   }
 
-  /**
-   * If solutions were split off.
-   */
-  public get splitOffSolutions(): boolean {
-    return this.foundSolution;
-  }
-
   public write(chunk: Uint8Array | string): void {
     if (chunk.length === 0) {
       return;
@@ -100,72 +93,52 @@ export class SolutionsSplitter {
     if (this.guessEnds) {
       const guess = SolutionsSplitter.guessSolutionsEnd(unscanned);
       if (guess >= 0) {
-        const end = this.text.length - unscanned.length + guess;
-        let solutions: unknown[] | undefined;
-        try {
-          solutions = this.parseSolutions(end);
-        } catch {
-          this.guessEnds = false;
-        }
-        if (solutions) {
+        if (this.splitOff(this.text.length - unscanned.length + guess)) {
           // A correct guess is between solutions, so the text after it is scanned from the start
           this.depth = 0;
           this.inString = false;
           this.escaped = false;
           unscanned = unscanned.slice(guess);
-          this.consumeSolutions(end, solutions);
+        } else {
+          this.guessEnds = false;
         }
       }
     }
     // After a correct guess, this usually only scans the start of an incomplete solution
     if (this.state === 'solutions') {
       const end = this.findSolutionsEnd(unscanned);
-      if (end >= 0) {
-        let solutions: unknown[];
-        try {
-          solutions = this.parseSolutions(end);
-        } catch {
-          this.passRest();
-          return;
-        }
-        this.consumeSolutions(end, solutions);
+      if (end >= 0 && !this.splitOff(end)) {
+        this.passRest();
       }
     }
   }
 
   /**
-   * Parse the solutions up to the given position in the current text.
+   * Pass on the solutions up to the given position in the current text, if these are valid,
+   * and only keep the text after these.
    * @param end A position between solutions, or at the end of the solutions.
+   * @return If the solutions were valid.
    */
-  protected parseSolutions(end: number): unknown[] {
-    if (end === 0) {
-      return [];
+  protected splitOff(end: number): boolean {
+    const first = this.foundSolution ? 1 : 0;
+    let solutions: unknown[];
+    try {
+      // The placeholder stands in for the solutions before, so that a comma must follow these
+      solutions = JSON.parse(`[${first ? 'null' : ''}${this.text.slice(0, end)}]`);
+    } catch {
+      return false;
     }
-    // The placeholder stands in for the solutions before, so that a comma must follow these
-    const solutions = JSON.parse(`[${this.foundSolution ? 'null' : ''}${this.text.slice(0, end)}]`);
-    return this.foundSolution ? solutions.slice(1) : solutions;
-  }
-
-  /**
-   * Pass on the given solutions, and only keep the text after these.
-   * @param end The position up to where the solutions were parsed.
-   * @param solutions The parsed solutions.
-   */
-  protected consumeSolutions(end: number, solutions: unknown[]): void {
-    if (end > 0) {
-      this.text = this.text.slice(end);
+    this.text = this.text.slice(end);
+    for (let i = first; i < solutions.length; i++) {
+      this.handlers.solution(solutions[i]);
     }
-    if (solutions.length > 0) {
-      this.foundSolution = true;
-    }
-    for (const solution of solutions) {
-      this.handlers.solution(solution);
-    }
+    this.foundSolution ||= solutions.length > first;
     // Either the solutions end here, or they are invalid
     const next = this.text.codePointAt(0);
     if (next === CHAR_SQUARE_CLOSE || next === CHAR_CURLY_CLOSE) {
       this.passRest();
     }
+    return true;
   }
 
   /**
@@ -173,8 +146,7 @@ export class SolutionsSplitter {
    */
   protected passRest(): void {
     if (this.state === 'solutions' && this.foundSolution) {
-      // The placeholder keeps the text valid, as a comma may follow the solutions that were split off
-      this.text = `null${this.text}`;
+      this.handlers.skipSolutions();
     }
     this.state = 'rest';
     const text = this.text;
@@ -308,4 +280,8 @@ export interface ISolutionsSplitterHandlers {
    * If all text that was passed on so far ends at the opening bracket of the solutions.
    */
   isAtSolutionsStart: () => boolean;
+  /**
+   * Continue as if the solutions that were split off were received, before the remaining text is passed on.
+   */
+  skipSolutions: () => void;
 }
