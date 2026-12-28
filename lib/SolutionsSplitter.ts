@@ -1,5 +1,5 @@
 /**
- * Splits the solutions off a SPARQL JSON results stream, and passes on other text.
+ * Splits the solutions off a SPARQL JSON results stream, and hands all other text to the `text` handler.
  *
  * Solutions are parsed in bulk by the native JSON parser.
  */
