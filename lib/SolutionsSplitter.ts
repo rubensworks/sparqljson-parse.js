@@ -13,10 +13,12 @@ export class SolutionsSplitter {
    */
   private text = '';
   /**
-   * The position up to where the end of a solution was searched, and the nesting depth at that position.
+   * The nesting depth at the end of the scanned text, if it ends within a string,
+   * and if so, if it ends with a backslash that escapes the next character.
    */
-  private position = 0;
   private depth = 0;
+  private inString = false;
+  private escaped = false;
   private guessEnds = true;
   private foundSolution = false;
 
@@ -45,11 +47,13 @@ export class SolutionsSplitter {
       return;
     }
     this.text += text;
+    let unscanned = text;
     if (this.state === 'head') {
       this.findSolutionsStart();
+      unscanned = this.text;
     }
     if (this.state === 'solutions') {
-      this.splitSolutions();
+      this.splitSolutions(unscanned);
     }
   }
 
@@ -89,31 +93,43 @@ export class SolutionsSplitter {
 
   /**
    * Split off all complete solutions in the current text.
+   * Only the text that was not scanned yet is searched, so that a solution over many chunks takes linear time.
+   * @param unscanned The end of the current text that was not scanned yet.
    */
-  protected splitSolutions(): void {
+  protected splitSolutions(unscanned: string): void {
     if (this.guessEnds) {
-      const end = SolutionsSplitter.guessSolutionsEnd(this.text);
-      let solutions: unknown[] | undefined;
-      try {
-        solutions = this.parseSolutions(end);
-      } catch {
-        this.guessEnds = false;
-      }
-      if (solutions) {
-        this.consumeSolutions(end, solutions);
+      const guess = SolutionsSplitter.guessSolutionsEnd(unscanned);
+      if (guess >= 0) {
+        const end = this.text.length - unscanned.length + guess;
+        let solutions: unknown[] | undefined;
+        try {
+          solutions = this.parseSolutions(end);
+        } catch {
+          this.guessEnds = false;
+        }
+        if (solutions) {
+          // A correct guess is between solutions, so the text after it is scanned from the start
+          this.depth = 0;
+          this.inString = false;
+          this.escaped = false;
+          unscanned = unscanned.slice(guess);
+          this.consumeSolutions(end, solutions);
+        }
       }
     }
     // After a correct guess, this usually only scans the start of an incomplete solution
     if (this.state === 'solutions') {
-      const end = this.findSolutionsEnd();
-      let solutions: unknown[];
-      try {
-        solutions = this.parseSolutions(end);
-      } catch {
-        this.passRest();
-        return;
+      const end = this.findSolutionsEnd(unscanned);
+      if (end >= 0) {
+        let solutions: unknown[];
+        try {
+          solutions = this.parseSolutions(end);
+        } catch {
+          this.passRest();
+          return;
+        }
+        this.consumeSolutions(end, solutions);
       }
-      this.consumeSolutions(end, solutions);
     }
   }
 
@@ -138,8 +154,6 @@ export class SolutionsSplitter {
   protected consumeSolutions(end: number, solutions: unknown[]): void {
     if (end > 0) {
       this.text = this.text.slice(end);
-      this.position = 0;
-      this.depth = 0;
     }
     if (solutions.length > 0) {
       this.foundSolution = true;
@@ -170,8 +184,8 @@ export class SolutionsSplitter {
 
   /**
    * Guess the end position of the last complete solution, without considering that braces may occur in strings.
-   * @param text A text that starts between two solutions.
-   * @return The end position, or 0 if there likely is no complete solution.
+   * @param text A text.
+   * @return The end position, or -1 if the text likely contains no end of a solution.
    */
   protected static guessSolutionsEnd(text: string): number {
     const arrayEnd = text.lastIndexOf(']');
@@ -187,27 +201,34 @@ export class SolutionsSplitter {
       }
       end = previous;
     }
-    return 0;
+    return -1;
   }
 
   /**
-   * Find the end position of the last complete solution,
-   * or the position of the closing bracket of the solutions if it was received.
-   * @return The position, or 0 if there is no complete solution.
+   * Scan the text that was not scanned yet for the end of the last complete solution,
+   * or for the closing bracket of the solutions.
+   * @param text The end of the current text that was not scanned yet.
+   * @return The position in the current text, or -1 if none was found.
    */
-  protected findSolutionsEnd(): number {
-    const text = this.text;
-    let end = 0;
-    for (; this.position < text.length; this.position++) {
-      switch (text.codePointAt(this.position)) {
-        case CHAR_QUOTE: {
-          const stringEnd = SolutionsSplitter.findStringEnd(text, this.position);
-          if (stringEnd < 0) {
+  protected findSolutionsEnd(text: string): number {
+    const offset = this.text.length - text.length;
+    let end = -1;
+    let position = 0;
+    if (this.inString) {
+      position = this.findStringEnd(text, 0) + 1;
+      if (position === 0) {
+        return end;
+      }
+    }
+    for (; position < text.length; position++) {
+      switch (text.codePointAt(position)) {
+        case CHAR_QUOTE:
+          this.inString = true;
+          position = this.findStringEnd(text, position + 1);
+          if (position < 0) {
             return end;
           }
-          this.position = stringEnd;
           break;
-        }
         case CHAR_CURLY_OPEN:
         case CHAR_SQUARE_OPEN:
           this.depth++;
@@ -215,10 +236,10 @@ export class SolutionsSplitter {
         case CHAR_CURLY_CLOSE:
         case CHAR_SQUARE_CLOSE:
           if (this.depth === 0) {
-            return this.position;
+            return offset + position;
           }
           if (--this.depth === 0) {
-            end = this.position + 1;
+            end = offset + position + 1;
           }
           break;
         default:
@@ -228,22 +249,36 @@ export class SolutionsSplitter {
   }
 
   /**
-   * Find the closing quote of a JSON string.
+   * Find the closing quote of the string that the given position is in.
    * @param text A text.
-   * @param start The position of the opening quote.
-   * @return The position of the closing quote, or -1 if the string is not complete.
+   * @param start A position within the string.
+   * @return The position of the closing quote, or -1 if the string does not end in the text.
    */
-  protected static findStringEnd(text: string, start: number): number {
-    let end = start;
-    let escapes: number;
-    do {
-      end = text.indexOf('"', end + 1);
-      escapes = 0;
-      while (text.codePointAt(end - 1 - escapes) === CHAR_BACKSLASH) {
-        escapes++;
+  protected findStringEnd(text: string, start: number): number {
+    if (start >= text.length) {
+      return -1;
+    }
+    if (this.escaped) {
+      this.escaped = false;
+      start++;
+    }
+    for (;;) {
+      const quote = text.indexOf('"', start);
+      const end = quote < 0 ? text.length : quote;
+      let backslashes = 0;
+      while (end - backslashes > start && text.codePointAt(end - backslashes - 1) === CHAR_BACKSLASH) {
+        backslashes++;
       }
-    } while (escapes % 2 === 1);
-    return end;
+      if (quote < 0) {
+        this.escaped = backslashes % 2 === 1;
+        return -1;
+      }
+      if (backslashes % 2 === 0) {
+        this.inString = false;
+        return quote;
+      }
+      start = quote + 1;
+    }
   }
 }
 

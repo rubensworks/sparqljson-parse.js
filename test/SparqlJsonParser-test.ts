@@ -3,6 +3,7 @@ import { arrayifyStream } from 'arrayify-stream';
 import 'jest-rdf';
 import { DataFactory } from 'rdf-data-factory';
 import streamifyString = require('streamify-string');
+import { SolutionsSplitter } from '../lib/SolutionsSplitter';
 import { SparqlJsonParser } from '../lib/SparqlJsonParser';
 
 const DF = new DataFactory();
@@ -410,6 +411,21 @@ describe('SparqlJsonParser', () => {
         const variables = new Promise(resolve => stream.on('variables', resolve));
         await expect(arrayifyStream(stream)).resolves.toEqual([{ '?a': DF.namedNode('a') }]);
         await expect(variables).resolves.toEqualRdfTermArray([ DF.variable('a') ]);
+      });
+
+      it('should scan the text of a solution over many chunks only once', async() => {
+        const guesses = jest.spyOn(<any> SolutionsSplitter, 'guessSolutionsEnd');
+        const scans = jest.spyOn(<any> SolutionsSplitter.prototype, 'findSolutionsEnd');
+        const value = 'a'.repeat(100_000);
+        const text = `{"results":{"bindings":[{"a":{"type":"literal","value":"${value}"}},{"a":{"type":"uri","value":"b"}}]}}`;
+        await expect(parseChunks(chunk(Buffer.from(text), 100))).resolves
+          .toEqual([{ '?a': DF.literal(value) }, { '?a': DF.namedNode('b') }]);
+        const length = (spy: jest.SpyInstance): number => spy.mock.calls
+          .reduce((sum, [ part ]) => sum + part.length, 0);
+        expect(length(guesses)).toBeLessThanOrEqual(text.length);
+        expect(length(scans)).toBeLessThanOrEqual(text.length);
+        guesses.mockRestore();
+        scans.mockRestore();
       });
 
       it('should parse a response with an empty solution', async() => {
