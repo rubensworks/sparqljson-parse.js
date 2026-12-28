@@ -1,14 +1,7 @@
 /**
- * Splits the solutions off a SPARQL JSON results stream, and passes on the other text.
+ * Splits the solutions off a SPARQL JSON results stream, and passes on other text.
  *
- * Solutions are parsed in bulk by the native JSON parser, which is much faster than tokenizing them in JavaScript.
- * For this, only the end of the last complete solution in the received text has to be found.
- * This end is guessed first, as searching for it is slower than parsing, and parsing fails if the guess is wrong.
- *
- * If solutions can not be parsed, all remaining text is passed on,
- * so that the receiver reports the error, or accepts the solutions if it is more lenient.
- * The receiver must then ignore the null value that stands in for the solutions that were split off before,
- * if {@link SolutionsSplitter#splitOffSolutions} is true.
+ * Solutions are parsed in bulk by the native JSON parser.
  */
 export class SolutionsSplitter {
   // Otherwise, a byte order mark is removed at the start of each chunk that follows a chunk not decoded as a stream
