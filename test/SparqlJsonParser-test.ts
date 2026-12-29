@@ -359,6 +359,18 @@ describe('SparqlJsonParser', () => {
       })).toEqual({ '?book': DF.literal('abc', 'en-us') });
     });
 
+    it('should accept lang on literals from Virtuoso', () => {
+      return expect(parser.parseJsonBindings({
+        book: { type: 'literal', value: 'abc', lang: 'en' },
+      })).toEqual({ '?book': DF.literal('abc', 'en') });
+    });
+
+    it('should prefer xml:lang over lang when both are present', () => {
+      return expect(parser.parseJsonBindings({
+        book: { type: 'literal', value: 'abc', 'xml:lang': 'en', lang: 'fr' },
+      })).toEqual({ '?book': DF.literal('abc', 'en') });
+    });
+
     it('should convert bindings with languaged literals with direction', () => {
       return expect(parser.parseJsonBindings({
         book: { type: 'literal', value: 'abc', 'xml:lang': 'en-us', 'its:dir': 'ltr' },

@@ -144,9 +144,10 @@ export class SparqlJsonParser {
       case 'bnode':
         value = this.dataFactory.blankNode(rawValue.value);
         break;
-      case 'literal':
-        if (rawValue['xml:lang']) {
-          const language = rawValue['xml:lang'];
+      case 'literal': {
+        // Virtuoso can return lang instead of xml:lang.
+        const language = rawValue['xml:lang'] ?? rawValue.lang;
+        if (language) {
           const direction = rawValue['its:dir'];
           value = this.dataFactory.literal(rawValue.value, { language, direction });
         } else if (rawValue.datatype) {
@@ -155,6 +156,7 @@ export class SparqlJsonParser {
           value = this.dataFactory.literal(rawValue.value);
         }
         break;
+      }
       case 'typed-literal':
       // Virtuoso uses this non-spec-compliant way of defining typed literals
         value = this.dataFactory.literal(rawValue.value, this.dataFactory.namedNode(rawValue.datatype));
